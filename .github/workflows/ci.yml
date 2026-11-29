@@ -55,17 +55,14 @@ jobs:
     if: needs.detect-changed-files.outputs.go == 'true'
     runs-on: graphide-linux-x64-32
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     env:
       TESTCONTAINERS_RYUK_DISABLED: "true"
     steps:
       - uses: actions/checkout@v7
-      - name: Pre-pull testcontainer images in background
-        run: |
-          docker info >/dev/null 2>&1 && (
-            docker pull -q postgres:16-alpine &
-            docker pull -q mysql:8.0.33 &
-            wait
-          ) || echo "Docker not ready or unavailable"
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.4'
@@ -81,21 +78,35 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/go-build
-          key: go-build-backend-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-build-backend-v2-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
+            go-build-backend-v2-${{ runner.os }}-
             go-build-backend-${{ runner.os }}-${{ hashFiles('go.sum') }}-
-            go-build-backend-${{ runner.os }}-
-      - name: Verify go.mod is tidy
+      - name: Run backend/tests shard ${{ matrix.shard }}/2
         run: |
-          go mod tidy
-          git diff --exit-code
-      - name: Run backend/tests
-        run: |
-          go test -parallel=32 -timeout 30m -ldflags "-w -s" -v ./backend/tests | tee test.log; rc=${PIPESTATUS[0]}
-          echo "backend/tests PASS count: $(grep -c -- '--- PASS:' test.log || true)"
-          exit $rc
+          set -euo pipefail
+          (
+            docker pull -q postgres:16-alpine &
+            docker pull -q mysql:8.0.33 &
+            wait
+          ) &
+          PULL_PID=$!
+          go test -c -ldflags "-w -s" -o /tmp/backend.test ./backend/tests
+          mapfile -t TESTS < <(/tmp/backend.test -test.list '^Test')
+          TOTAL=${#TESTS[@]}
+          SHARD=${{ matrix.shard }}
+          SHARDS=2
+          bucket=()
+          for ((i=SHARD; i<TOTAL; i+=SHARDS)); do
+            bucket+=("${TESTS[$i]}")
+          done
+          regex="^($(IFS='|'; echo "${bucket[*]}"))$"
+          echo "Running ${#bucket[@]}/$TOTAL top-level tests in backend/tests (shard $((SHARD+1))/$SHARDS)"
+          wait "$PULL_PID"
+          (cd backend/tests && /tmp/backend.test -test.v -test.parallel=32 -test.timeout=30m -test.run="$regex" | tee /tmp/test.log; exit ${PIPESTATUS[0]})
+          echo "backend/tests shard $((SHARD+1)) PASS count: $(grep -c -- '--- PASS:' /tmp/test.log || true)"
       - name: Pretty print tests running time
-        run: grep --color=never -e '--- PASS:' -e '--- FAIL:' test.log | sed 's/[:()]//g' | awk '{print $2,$3,$4}' | sort -t' ' -nk3 -r | awk '{sum += $3; print $1,$2,$3,sum"s"}' | head -n 40
+        run: grep --color=never -e '--- PASS:' -e '--- FAIL:' /tmp/test.log | sed 's/[:()]//g' | awk '{print $2,$3,$4}' | sort -t' ' -nk3 -r | awk '{sum += $3; print $1,$2,$3,sum"s"}' | head -n 30
 
   go-tests-mcp:
     needs: detect-changed-files
@@ -119,10 +130,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/go-build
-          key: go-build-mcp-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-build-mcp-v2-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
+            go-build-mcp-v2-${{ runner.os }}-
             go-build-mcp-${{ runner.os }}-${{ hashFiles('go.sum') }}-
-            go-build-mcp-${{ runner.os }}-
+      - name: Verify go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code
       - name: Run backend/api/mcp tests in parallel shards
         run: |
           set -euo pipefail
@@ -163,13 +178,6 @@ jobs:
       TESTCONTAINERS_RYUK_DISABLED: "true"
     steps:
       - uses: actions/checkout@v7
-      - name: Pre-pull testcontainer images in background
-        run: |
-          docker info >/dev/null 2>&1 && (
-            docker pull -q postgres:16-alpine &
-            docker pull -q mysql:8.0.33 &
-            wait
-          ) || echo "Docker not ready or unavailable"
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.4'
@@ -185,16 +193,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/go-build
-          key: go-build-other-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-build-other-v2-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
+            go-build-other-v2-${{ runner.os }}-
             go-build-other-${{ runner.os }}-${{ hashFiles('go.sum') }}-
-            go-build-other-${{ runner.os }}-
       - name: Run remaining Go packages
         run: |
           set -euo pipefail
+          (
+            docker pull -q postgres:16-alpine &
+            docker pull -q mysql:8.0.33 &
+            wait
+          ) &
+          PULL_PID=$!
           mapfile -t PKGS < <(go list ./... | grep -vE '^github\.com/bytebase/bytebase/backend/(tests|api/mcp)$')
           echo "Running ${#PKGS[@]} Go packages"
-          go test -p=32 -timeout 30m -ldflags "-w -s" -v \
+          wait "$PULL_PID"
+          go test -count=1 -p=32 -timeout 30m -ldflags "-w -s" -v \
             ./backend/component/review \
             ./backend/api/v1 \
             ./backend/plugin/db/drivers \
@@ -224,16 +239,14 @@ jobs:
           key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
             go-mod-${{ runner.os }}-
-      - name: Cache Go build and golangci-lint
+      - name: Cache Go build
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cache/go-build
-            ~/.cache/golangci-lint
-          key: golangci-lint-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yaml') }}-${{ github.sha }}
+          path: ~/.cache/go-build
+          key: go-build-lint-v2-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
+            go-build-lint-v2-${{ runner.os }}-
             golangci-lint-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yaml') }}-
-            golangci-lint-${{ runner.os }}-
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
@@ -276,7 +289,7 @@ jobs:
       - uses: pnpm/setup@v3
         with:
           version: '12.23.0'
-      - name: Configure and cache pnpm store
+      - name: Configure pnpm store
         run: pnpm config set store-dir ~/.pnpm-store
       - uses: actions/cache@v4
         with:
@@ -324,7 +337,7 @@ jobs:
           go-version: '1.27.4'
           cache: false
       - name: Validate links
-        run: go test -timeout 600s -v ./scripts/...
+        run: go test -count=1 -timeout 600s -v ./scripts/...
 
   frontend-vitest:
     needs: detect-changed-files
@@ -334,7 +347,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -344,7 +357,7 @@ jobs:
       - uses: pnpm/setup@v3
         with:
           version: '12.23.0'
-      - name: Configure and cache pnpm store
+      - name: Configure pnpm store
         run: pnpm config set store-dir ~/.pnpm-store
       - uses: actions/cache@v4
         with:
@@ -355,11 +368,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --prefer-offline
         working-directory: frontend
-      - name: Run vitest shard ${{ matrix.shard }}/4
+      - name: Run vitest shard ${{ matrix.shard }}/6
         working-directory: frontend
         run: |
           pnpm run prepare
-          pnpm exec vitest run --passWithNoTests --shard=${{ matrix.shard }}/4
+          pnpm exec vitest run --passWithNoTests --shard=${{ matrix.shard }}/6
 
   lint-protos:
     needs: detect-changed-files
