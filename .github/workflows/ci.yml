@@ -5,6 +5,10 @@ on:
     branches:
       - 'main'
       - 'release/*.*.*'
+  push:
+    branches:
+      - 'main'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,7 +19,7 @@ concurrency:
 
 jobs:
   detect-changed-files:
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-2
     timeout-minutes: 5
     outputs:
       go: ${{ steps.detect.outputs.go }}
@@ -30,59 +34,206 @@ jobs:
       - name: Detect which areas changed
         id: detect
         run: |
-          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
-          changed() { grep -qE "$1" <<<"$files" && echo true || echo false; }
-          # backend/api/mcp renders these frontend cases too.
-          go=$(changed '^(backend/|action/|proto/.*\.go$|go\.(mod|sum)$|\.golangci\.yaml$|frontend/src/routes/project/gitops-workflow-cases/|\.github/workflows/ci\.yml$)')
-          # The frontend gate's `prepare` script also reads these backend files.
-          frontend=$(changed '^(frontend/|backend/enterprise/plan\.yaml$|backend/common/permission/permission\.yaml$|backend/api/mcp/gen/openapi\.yaml$|scripts/check_link_test\.go$|\.github/workflows/ci\.yml$)')
-          proto=$(changed '^(proto/|\.github/workflows/ci\.yml$)')
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            go=true
+            frontend=true
+            proto=true
+          else
+            files=$(git diff --name-only --no-renames HEAD^1 HEAD)
+            changed() { grep -qE "$1" <<<"$files" && echo true || echo false; }
+            # backend/api/mcp renders these frontend cases too.
+            go=$(changed '^(backend/|action/|proto/.*\.go$|go\.(mod|sum)$|\.golangci\.yaml$|frontend/src/routes/project/gitops-workflow-cases/|\.github/workflows/ci\.yml$)')
+            # The frontend gate's `prepare` script also reads these backend files.
+            frontend=$(changed '^(frontend/|backend/enterprise/plan\.yaml$|backend/common/permission/permission\.yaml$|backend/api/mcp/gen/openapi\.yaml$|scripts/check_link_test\.go$|\.github/workflows/ci\.yml$)')
+            proto=$(changed '^(proto/|\.github/workflows/ci\.yml$)')
+          fi
           printf 'go=%s\nfrontend=%s\nproto=%s\n' "$go" "$frontend" "$proto" >> "$GITHUB_OUTPUT"
           echo "Changed areas: go=$go, frontend=$frontend, proto=$proto. Checks for an unchanged area are skipped, and all-checks-passed counts a skipped check as passing." | tee -a "$GITHUB_STEP_SUMMARY"
 
-  go-tests:
+  go-tests-backend:
     needs: detect-changed-files
     if: needs.detect-changed-files.outputs.go == 'true'
-    runs-on: self-hosted
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 30
+    env:
+      TESTCONTAINERS_RYUK_DISABLED: "true"
     steps:
       - uses: actions/checkout@v7
+      - name: Pre-pull testcontainer images in background
+        run: |
+          docker info >/dev/null 2>&1 && (
+            docker pull -q postgres:16-alpine &
+            docker pull -q mysql:8.0.33 &
+            wait
+          ) || echo "Docker not ready or unavailable"
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.4'
-          cache: false # Caching is slow.
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+      - name: Cache Go build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-backend-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-backend-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-build-backend-${{ runner.os }}-
       - name: Verify go.mod is tidy
         run: |
           go mod tidy
           git diff --exit-code
-      - name: Run all tests
-        # go test runs packages in command-line order. backend/tests is the
-        # longest package by far, so it goes first instead of after the ~130
-        # packages that sort before it alphabetically.
-        #
-        # ./... covers the whole module, not just backend and action: a
-        # dependency bump can break any package, and ./scripts was otherwise
-        # reached only by the frontend job, which a Go-only change skips.
-        run: go test -p=8 -timeout 30m -ldflags "-w -s" -v ./backend/tests ./backend/api/v1 ./... | tee test.log; exit ${PIPESTATUS[0]}
+      - name: Run backend/tests
+        run: |
+          go test -parallel=32 -timeout 30m -ldflags "-w -s" -v ./backend/tests | tee test.log; rc=${PIPESTATUS[0]}
+          echo "backend/tests PASS count: $(grep -c -- '--- PASS:' test.log || true)"
+          exit $rc
       - name: Pretty print tests running time
-        # grep: filter out lines like "--- PASS: Test (15.04s)"
-        # sed: remove unnecessary characters
-        # awk: re-format lines to "PASS: Test (15.04s)"
-        # sort: cut into columns by delimiter ' ' (single space) and sort by column 3 (test time in seconds) as numeric type in reverse order (largest comes first)
-        # awk: accumulate sum by test time in seconds
-        run: grep --color=never -e '--- PASS:' -e '--- FAIL:' test.log | sed 's/[:()]//g' | awk '{print $2,$3,$4}' | sort -t' ' -nk3 -r | awk '{sum += $3; print $1,$2,$3,sum"s"}'
+        run: grep --color=never -e '--- PASS:' -e '--- FAIL:' test.log | sed 's/[:()]//g' | awk '{print $2,$3,$4}' | sort -t' ' -nk3 -r | awk '{sum += $3; print $1,$2,$3,sum"s"}' | head -n 40
 
-  golangci-lint:
+  go-tests-mcp:
     needs: detect-changed-files
     if: needs.detect-changed-files.outputs.go == 'true'
-    runs-on: self-hosted
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.4'
-          cache: false # Caching is slow.
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+      - name: Cache Go build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-mcp-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-mcp-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-build-mcp-${{ runner.os }}-
+      - name: Run backend/api/mcp tests in parallel shards
+        run: |
+          set -euo pipefail
+          go test -c -ldflags "-w -s" -o /tmp/mcp.test ./backend/api/mcp
+          mapfile -t TESTS < <(/tmp/mcp.test -test.list '^Test')
+          TOTAL=${#TESTS[@]}
+          echo "Discovered $TOTAL top-level tests in backend/api/mcp"
+          SHARDS=16
+          pids=()
+          for ((s=0; s<SHARDS; s++)); do
+            bucket=()
+            for ((i=s; i<TOTAL; i+=SHARDS)); do
+              bucket+=("${TESTS[$i]}")
+            done
+            [ ${#bucket[@]} -eq 0 ] && continue
+            regex="^($(IFS='|'; echo "${bucket[*]}"))$"
+            (cd backend/api/mcp && /tmp/mcp.test -test.v -test.timeout=30m -test.run="$regex" > "/tmp/mcp_shard_${s}.log" 2>&1) &
+            pids+=($!)
+          done
+          status=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              status=1
+            fi
+          done
+          echo "backend/api/mcp PASS count: $(grep -c -- '--- PASS:' /tmp/mcp_shard_*.log | awk -F: '{s+=$2} END {print s}')"
+          if [ "$status" -ne 0 ]; then
+            grep -H -B2 -A15 -- '--- FAIL:' /tmp/mcp_shard_*.log || tail -n 200 /tmp/mcp_shard_*.log
+          fi
+          exit $status
+
+  go-tests-other:
+    needs: detect-changed-files
+    if: needs.detect-changed-files.outputs.go == 'true'
+    runs-on: graphide-linux-x64-32
+    timeout-minutes: 30
+    env:
+      TESTCONTAINERS_RYUK_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pre-pull testcontainer images in background
+        run: |
+          docker info >/dev/null 2>&1 && (
+            docker pull -q postgres:16-alpine &
+            docker pull -q mysql:8.0.33 &
+            wait
+          ) || echo "Docker not ready or unavailable"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+      - name: Cache Go build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-other-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-other-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-build-other-${{ runner.os }}-
+      - name: Run remaining Go packages
+        run: |
+          set -euo pipefail
+          mapfile -t PKGS < <(go list ./... | grep -vE '^github\.com/bytebase/bytebase/backend/(tests|api/mcp)$')
+          echo "Running ${#PKGS[@]} Go packages"
+          go test -p=32 -timeout 30m -ldflags "-w -s" -v \
+            ./backend/component/review \
+            ./backend/api/v1 \
+            ./backend/plugin/db/drivers \
+            ./backend/store \
+            ./backend/component/recovery \
+            ./backend/enterprise \
+            "${PKGS[@]}" | tee test.log; rc=${PIPESTATUS[0]}
+          echo "go-tests-other PASS count: $(grep -c -- '--- PASS:' test.log || true)"
+          echo "go-tests-other package ok count: $(grep -cE '^ok[[:space:]]+' test.log || true)"
+          exit $rc
+
+  golangci-lint:
+    needs: detect-changed-files
+    if: needs.detect-changed-files.outputs.go == 'true'
+    runs-on: graphide-linux-x64-32
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+      - name: Cache Go build and golangci-lint
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            golangci-lint-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yaml') }}-
+            golangci-lint-${{ runner.os }}-
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
@@ -105,50 +256,115 @@ jobs:
           fi
       - name: golangci-lint
         env:
-          # Go's default GOGC=100 collects every time a ~5 GB live heap doubles, which
-          # is the wrong policy for a batch run. Collecting near a target instead is
-          # cheaper on CPU, wall and peak RSS alike. GOMEMLIMIT is a soft limit over
-          # Go-managed memory, not a guaranteed RSS ceiling, but it holds in practice
-          # here: 10.17 GB peak measured, against 11.05 GB with the default.
           GOGC: "off"
-          GOMEMLIMIT: 10GiB
-        run: golangci-lint run --verbose -j 8 --timeout 30m --max-same-issues=30 --allow-parallel-runners
+        run: |
+          MEM_GIB=$(awk '/MemTotal/ {g=int($2/1024/1024*0.75); if (g<10) g=10; print g}' /proc/meminfo)
+          echo "Runner CPUs=$(nproc), GOMEMLIMIT=${MEM_GIB}GiB"
+          GOMEMLIMIT="${MEM_GIB}GiB" golangci-lint run --verbose -j "$(nproc)" --timeout 30m --max-same-issues=30 --allow-parallel-runners
 
-  frontend-tests:
+  frontend-checks:
     needs: detect-changed-files
     if: needs.detect-changed-files.outputs.frontend == 'true'
-    runs-on: self-hosted
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: '26.13.0'
-          # The runner's pnpm store persists between runs, so the Actions
-          # cache adds nothing and downloading it is slow.
           cache: ''
       - uses: pnpm/setup@v3
         with:
           version: '12.23.0'
+      - name: Configure and cache pnpm store
+        run: pnpm config set store-dir ~/.pnpm-store
+      - uses: actions/cache@v4
+        with:
+          path: ~/.pnpm-store
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --prefer-offline
         working-directory: frontend
-      # Single gate, identical to what contributors run locally. The stages
-      # it runs are listed in frontend/scripts/run-gate.mjs.
-      - name: Test
-        run: pnpm test
+      - name: Run frontend checks (biome, guards, tsc, bundle)
         working-directory: frontend
+        run: |
+          pnpm run prepare
+          node --input-type=module -e '
+            import { spawn } from "node:child_process";
+            import { readdirSync } from "node:fs";
+            const GUARDS = readdirSync("./scripts").filter((f) => /^check-.*(?<!\.test)\.mjs$/.test(f)).sort();
+            const BIG_HEAP = { NODE_OPTIONS: "--max_old_space_size=8000" };
+            const STAGES = [
+              { name: "biome", argv: ["pnpm", "exec", "biome", "ci", "."] },
+              { name: "guards", argv: ["sh", "-c", [...GUARDS.map((g) => `node scripts/${g}`), "node scripts/sort-i18n-keys.mjs --check"].join(" && ")] },
+              { name: "tsc", argv: ["pnpm", "exec", "tsc", "--build", "--force"], env: BIG_HEAP },
+              { name: "bundle", argv: ["pnpm", "exec", "vite", "build", "--mode", "release", "--outDir=dist-check", "--emptyOutDir"], env: { ...BIG_HEAP, BB_SKIP_LEGACY: "1" } },
+            ];
+            const results = await Promise.all(STAGES.map(({ name, argv, env }) => new Promise((res) => {
+              const t0 = Date.now();
+              const p = spawn(argv[0], argv.slice(1), { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+              const out = [];
+              p.stdout.on("data", (c) => out.push(c));
+              p.stderr.on("data", (c) => out.push(c));
+              p.on("close", (code) => {
+                const s = ((Date.now() - t0) / 1000).toFixed(1);
+                process.stderr.write(`${code === 0 ? "ok  " : "FAIL"} ${name} (${s}s)\n`);
+                res({ name, code: code ?? 1, out: Buffer.concat(out).toString() });
+              });
+            })));
+            for (const r of results) {
+              if (r.code !== 0) process.stdout.write(`\n=== FAIL ${r.name} ===\n${r.out}\n`);
+            }
+            if (results.some((r) => r.code !== 0)) process.exit(1);
+          '
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.4'
-          cache: false # Caching is slow.
+          cache: false
       - name: Validate links
         run: go test -timeout 600s -v ./scripts/...
+
+  frontend-vitest:
+    needs: detect-changed-files
+    if: needs.detect-changed-files.outputs.frontend == 'true'
+    runs-on: graphide-linux-x64-16
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: ''
+      - uses: pnpm/setup@v3
+        with:
+          version: '12.23.0'
+      - name: Configure and cache pnpm store
+        run: pnpm config set store-dir ~/.pnpm-store
+      - uses: actions/cache@v4
+        with:
+          path: ~/.pnpm-store
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('frontend/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --prefer-offline
+        working-directory: frontend
+      - name: Run vitest shard ${{ matrix.shard }}/4
+        working-directory: frontend
+        run: |
+          pnpm run prepare
+          pnpm exec vitest run --passWithNoTests --shard=${{ matrix.shard }}/4
 
   lint-protos:
     needs: detect-changed-files
     if: needs.detect-changed-files.outputs.proto == 'true'
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-4
     permissions:
       contents: read
       pull-requests: write
@@ -167,10 +383,10 @@ jobs:
   # The only check the main ruleset requires, so every job that must pass
   # belongs in `needs`.
   all-checks-passed:
-    needs: [detect-changed-files, go-tests, golangci-lint, frontend-tests, lint-protos]
+    needs: [detect-changed-files, go-tests-backend, go-tests-mcp, go-tests-other, golangci-lint, frontend-checks, frontend-vitest, lint-protos]
     # always() on the job and its step: a cancelled run must fail this check, not skip it.
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-2
     timeout-minutes: 5
     steps:
       - name: Fail if any job failed or was cancelled
